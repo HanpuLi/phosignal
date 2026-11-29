@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 
 private let profileModeOptions: [(id: String, name: String)] = [
+    ("attention", "Attention"),
     ("smart", "Smart"),
     ("focus", "Focus"),
     ("agent", "Agent-aware"),
@@ -41,6 +42,36 @@ private let profilePreviewSourceOptions: [(id: String, name: String)] = [
     ("concurrent", "Concurrent agents")
 ]
 
+private let profileWorkingOptions: [(id: String, name: String)] = [
+    ("silent", "Silent (no output)"),
+    ("subtle", "Subtle (low keyboard breathe, faint glow)"),
+    ("full", "Full working pattern")
+]
+
+private let profileDoneTimeoutOptions: [(minutes: Double, name: String)] = [
+    (0, "Until acknowledged"), (10, "10 minutes"), (30, "30 minutes"),
+    (60, "1 hour"), (120, "2 hours"), (240, "4 hours")
+]
+
+private let outputScreenOptions: [(id: String, name: String)] = [
+    ("auto", "Auto — only while the keyboard is hidden (lid closed)"),
+    ("always", "Always"),
+    ("off", "Off")
+]
+
+private let outputEdgeOptions: [(id: String, name: String)] = [
+    ("top", "Top edge"), ("bottom", "Bottom edge"), ("left", "Left edge"),
+    ("right", "Right edge"), ("all", "All edges")
+]
+
+private let outputDisplayOptions: [(id: String, name: String)] = [
+    ("main", "Main screen (menu bar)"), ("all", "All screens")
+]
+
+private let outputHiddenKeyboardOptions: [(id: String, name: String)] = [
+    ("release", "Return it to macOS"), ("keep", "Keep driving it")
+]
+
 private func profileModeName(_ id: String) -> String {
     profileModeOptions.first(where: { $0.id == id })?.name ?? id
 }
@@ -57,6 +88,10 @@ private func profileMagName(_ id: String, source: Bool = false) -> String {
 private func modeSummary(_ mode: String) -> String {
     let store = SignalProfiles.load()
     let p = SignalProfiles.profile(for: mode, store: store)
+    if p.attention.enabled {
+        let timeout = p.attention.doneTimeoutMinutes > 0 ? "\(Int(p.attention.doneTimeoutMinutes))m" : "until seen"
+        return "Attention · working \(p.attention.working) · approval ×\(p.approval.flashes) repeating · done \(timeout)"
+    }
     let state: String
     if mode == "custom" {
         state = store.activeCustomPreset
@@ -99,6 +134,27 @@ final class ProfileSettingsController: NSViewController {
     private var eventOnValue: [String: NSTextField] = [:]
     private var eventOffValue: [String: NSTextField] = [:]
 
+    private let attentionEnabled = NSButton(checkboxWithTitle: "Attention mode: approval and done stay lit until handled", target: nil, action: nil)
+    private let workingPopup = NSPopUpButton()
+    private let doneTimeoutPopup = NSPopUpButton()
+    private let approvalPauseSlider = NSSlider(value: 0.6, minValue: 0.2, maxValue: 5, target: nil, action: nil)
+    private let donePauseSlider = NSSlider(value: 2.2, minValue: 0.2, maxValue: 10, target: nil, action: nil)
+    private let approvalPauseValue = label("", size: 10.5, color: .secondaryLabelColor)
+    private let donePauseValue = label("", size: 10.5, color: .secondaryLabelColor)
+
+    private let screenModePopup = NSPopUpButton()
+    private let edgePopup = NSPopUpButton()
+    private let displaysPopup = NSPopUpButton()
+    private let hiddenKeyboardPopup = NSPopUpButton()
+    private let thicknessSlider = NSSlider(value: 8, minValue: 2, maxValue: 48, target: nil, action: nil)
+    private let intensitySlider = NSSlider(value: 0.75, minValue: 0.1, maxValue: 1, target: nil, action: nil)
+    private let thicknessValue = label("", size: 11, weight: .medium, color: .secondaryLabelColor)
+    private let intensityValue = label("", size: 11, weight: .medium, color: .secondaryLabelColor)
+    private let menuBarStateCheck = NSButton(checkboxWithTitle: "Colour and blink the menu-bar icon for approval / done", target: nil, action: nil)
+    private var outputsTimer: Timer?
+
+    var onTestGlow: ((EffectiveVisual, ScreenSettings) -> Void)?
+
     private let saveStatus = label("", size: 10.5, weight: .medium, color: .secondaryLabelColor)
     private let previewSourcePopup = NSPopUpButton()
     private var saveButton: NSButton!
@@ -111,7 +167,7 @@ final class ProfileSettingsController: NSViewController {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override func loadView() {
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 700, height: 660))
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 700, height: 720))
         view = root
 
         let stack = NSStackView()
@@ -180,7 +236,7 @@ final class ProfileSettingsController: NSViewController {
         let tabs = NSTabView()
         tabs.translatesAutoresizingMaskIntoConstraints = false
         tabs.widthAnchor.constraint(equalToConstant: 664).isActive = true
-        tabs.heightAnchor.constraint(equalToConstant: 455).isActive = true
+        tabs.heightAnchor.constraint(equalToConstant: 515).isActive = true
 
         let keyboardTab = NSTabViewItem(identifier: "keyboard")
         keyboardTab.label = "Keyboard"
@@ -196,6 +252,11 @@ final class ProfileSettingsController: NSViewController {
         eventTab.label = "Events"
         eventTab.view = makeEventsTab()
         tabs.addTabViewItem(eventTab)
+
+        let screenTab = NSTabViewItem(identifier: "screen")
+        screenTab.label = "Screen & visibility"
+        screenTab.view = makeScreenTab()
+        tabs.addTabViewItem(screenTab)
         stack.addArrangedSubview(tabs)
 
         let bottom = NSStackView()
@@ -235,7 +296,10 @@ final class ProfileSettingsController: NSViewController {
         super.viewWillDisappear()
     }
 
-    deinit { autosaveTimer?.invalidate() }
+    deinit {
+        autosaveTimer?.invalidate()
+        outputsTimer?.invalidate()
+    }
 
     func selectMode(_ mode: String) {
         guard signalValidModes.contains(mode) else { return }
@@ -484,9 +548,205 @@ final class ProfileSettingsController: NSViewController {
     private func makeEventsTab() -> NSView {
         let root = NSView()
         let stack = tabStack(in: root)
+        stack.spacing = 10
         stack.addArrangedSubview(eventSection("Attention / approval", key: "approval"))
         stack.addArrangedSubview(eventSection("Completion / done", key: "done"))
+        stack.addArrangedSubview(attentionSection())
         return root
+    }
+
+    private func popupRow(_ title: String, _ popup: NSPopUpButton, _ options: [String], width: CGFloat = 300, titleWidth: CGFloat = 150) -> NSView {
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 10
+        let t = label(title, size: 11.5)
+        t.widthAnchor.constraint(equalToConstant: titleWidth).isActive = true
+        popup.removeAllItems()
+        popup.addItems(withTitles: options)
+        popup.target = self
+        popup.widthAnchor.constraint(equalToConstant: width).isActive = true
+        row.addArrangedSubview(t)
+        row.addArrangedSubview(popup)
+        return row
+    }
+
+    private func attentionSection() -> NSView {
+        let box = NSBox()
+        box.title = "Attention mode"
+        box.boxType = .primary
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 7
+        stack.edgeInsets = NSEdgeInsets(top: 6, left: 12, bottom: 10, right: 12)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        box.contentView?.addSubview(stack)
+        if let c = box.contentView {
+            NSLayoutConstraint.activate([
+                stack.leadingAnchor.constraint(equalTo: c.leadingAnchor),
+                stack.trailingAnchor.constraint(equalTo: c.trailingAnchor),
+                stack.topAnchor.constraint(equalTo: c.topAnchor),
+                stack.bottomAnchor.constraint(equalTo: c.bottomAnchor)
+            ])
+        }
+        attentionEnabled.target = self
+        attentionEnabled.action = #selector(controlChanged(_:))
+        stack.addArrangedSubview(attentionEnabled)
+        stack.addArrangedSubview(popupRow("While agents work", workingPopup, profileWorkingOptions.map { $0.name }, width: 290, titleWidth: 130))
+        workingPopup.action = #selector(controlChanged(_:))
+        stack.addArrangedSubview(popupRow("Done stays lit", doneTimeoutPopup, profileDoneTimeoutOptions.map { $0.name }, width: 180, titleWidth: 130))
+        doneTimeoutPopup.action = #selector(controlChanged(_:))
+
+        let pauses = NSStackView()
+        pauses.orientation = .horizontal
+        pauses.alignment = .centerY
+        pauses.spacing = 7
+        for (title, slider, value) in [("Approval repeat gap", approvalPauseSlider, approvalPauseValue),
+                                       ("Done repeat gap", donePauseSlider, donePauseValue)] {
+            slider.target = self
+            slider.action = #selector(controlChanged(_:))
+            slider.isContinuous = true
+            slider.widthAnchor.constraint(equalToConstant: 120).isActive = true
+            value.widthAnchor.constraint(equalToConstant: 38).isActive = true
+            pauses.addArrangedSubview(label(title, size: 10.5, color: .secondaryLabelColor))
+            pauses.addArrangedSubview(slider)
+            pauses.addArrangedSubview(value)
+        }
+        stack.addArrangedSubview(pauses)
+        box.widthAnchor.constraint(equalToConstant: 615).isActive = true
+        box.heightAnchor.constraint(equalToConstant: 150).isActive = true
+        return box
+    }
+
+    private func makeScreenTab() -> NSView {
+        let root = NSView()
+        let stack = tabStack(in: root)
+        stack.spacing = 11
+
+        let intro = wrappingLabel(
+            "These settings apply to every profile. The on-screen glow is a thin, click-through gradient that never takes focus; it follows the same approval / done / working pattern as the keyboard. With the lid closed the keyboard light cannot be seen, so Auto moves the signal to the screen.",
+            size: 11, color: .secondaryLabelColor, lines: 3
+        )
+        intro.widthAnchor.constraint(equalToConstant: 610).isActive = true
+        stack.addArrangedSubview(intro)
+
+        stack.addArrangedSubview(popupRow("On-screen glow", screenModePopup, outputScreenOptions.map { $0.name }, width: 360))
+        stack.addArrangedSubview(popupRow("Edge", edgePopup, outputEdgeOptions.map { $0.name }, width: 200))
+        stack.addArrangedSubview(popupRow("Screens", displaysPopup, outputDisplayOptions.map { $0.name }, width: 240))
+        for p in [screenModePopup, edgePopup, displaysPopup, hiddenKeyboardPopup] { p.action = #selector(outputsChanged(_:)) }
+
+        for (title, slider, value) in [("Thickness", thicknessSlider, thicknessValue), ("Intensity", intensitySlider, intensityValue)] {
+            let row = NSStackView()
+            row.orientation = .horizontal
+            row.alignment = .centerY
+            row.spacing = 10
+            let t = label(title, size: 11.5)
+            t.widthAnchor.constraint(equalToConstant: 150).isActive = true
+            slider.target = self
+            slider.action = #selector(outputsChanged(_:))
+            slider.isContinuous = true
+            slider.widthAnchor.constraint(equalToConstant: 360).isActive = true
+            value.alignment = .right
+            value.widthAnchor.constraint(equalToConstant: 60).isActive = true
+            row.addArrangedSubview(t)
+            row.addArrangedSubview(slider)
+            row.addArrangedSubview(value)
+            stack.addArrangedSubview(row)
+        }
+
+        stack.addArrangedSubview(popupRow("Keyboard while hidden", hiddenKeyboardPopup, outputHiddenKeyboardOptions.map { $0.name }, width: 200))
+        menuBarStateCheck.target = self
+        menuBarStateCheck.action = #selector(outputsChanged(_:))
+        stack.addArrangedSubview(menuBarStateCheck)
+
+        let testRow = NSStackView()
+        testRow.orientation = .horizontal
+        testRow.spacing = 8
+        let approval = smallButton("Test glow · approval", #selector(testGlowApproval))
+        let done = smallButton("Test glow · done", #selector(testGlowDone))
+        testRow.addArrangedSubview(approval)
+        testRow.addArrangedSubview(done)
+        testRow.addArrangedSubview(label("Shows the glow for 5 s on the selected screens, whatever the lid state.", size: 10.5, color: .tertiaryLabelColor))
+        stack.addArrangedSubview(testRow)
+        return root
+    }
+
+    private func loadOutputs() {
+        let o = store.outputs
+        screenModePopup.selectItem(at: outputScreenOptions.firstIndex(where: { $0.id == o.screen }) ?? 0)
+        edgePopup.selectItem(at: outputEdgeOptions.firstIndex(where: { $0.id == o.screenEdge }) ?? 0)
+        displaysPopup.selectItem(at: outputDisplayOptions.firstIndex(where: { $0.id == o.screenDisplays }) ?? 0)
+        hiddenKeyboardPopup.selectItem(at: outputHiddenKeyboardOptions.firstIndex(where: { $0.id == o.keyboardWhenHidden }) ?? 0)
+        thicknessSlider.doubleValue = o.screenThickness
+        intensitySlider.doubleValue = o.screenIntensity
+        menuBarStateCheck.state = o.menuBarState ? .on : .off
+        updateOutputLabels()
+    }
+
+    private func outputsFromControls() -> SignalOutputSettings {
+        SignalOutputSettings(
+            screen: selectedID(screenModePopup, options: outputScreenOptions),
+            screenEdge: selectedID(edgePopup, options: outputEdgeOptions),
+            screenThickness: thicknessSlider.doubleValue.rounded(),
+            screenIntensity: (intensitySlider.doubleValue * 100).rounded() / 100,
+            screenDisplays: selectedID(displaysPopup, options: outputDisplayOptions),
+            keyboardWhenHidden: selectedID(hiddenKeyboardPopup, options: outputHiddenKeyboardOptions),
+            menuBarState: menuBarStateCheck.state == .on
+        ).sanitized()
+    }
+
+    private func updateOutputLabels() {
+        thicknessValue.stringValue = "\(Int(thicknessSlider.doubleValue.rounded())) pt"
+        intensityValue.stringValue = "\(Int((intensitySlider.doubleValue * 100).rounded()))%"
+    }
+
+    @objc private func outputsChanged(_ sender: NSControl) {
+        guard !isLoading else { return }
+        updateOutputLabels()
+        outputsTimer?.invalidate()
+        outputsTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: false) { [weak self] _ in self?.saveOutputs() }
+    }
+
+    private func saveOutputs() {
+        outputsTimer?.invalidate()
+        outputsTimer = nil
+        let o = outputsFromControls()
+        do {
+            try persist { $0.outputs = o }
+            updateSaveStatus(saved: !dirty)
+            appLog("outputs saved screen=\(o.screen) edge=\(o.screenEdge) thickness=\(o.screenThickness) intensity=\(o.screenIntensity) displays=\(o.screenDisplays) keyboardWhenHidden=\(o.keyboardWhenHidden)")
+        } catch {
+            updateSaveStatus(saved: false, error: error.localizedDescription)
+        }
+    }
+
+    private func testGlow(_ kind: String) {
+        let p = profileFromControls()
+        let cfg = kind == "approval" ? p.approval : p.done
+        var v = EffectiveVisual()
+        v.kind = kind
+        v.pattern = "group"
+        v.color = cfg.style.contains("amber") ? "amber" : (cfg.style.contains("green") ? "green" : (kind == "approval" ? "amber" : "green"))
+        v.flashes = cfg.flashes
+        v.on = cfg.on
+        v.off = cfg.off
+        v.pause = kind == "approval" ? p.attention.approvalPause : p.attention.donePause
+        let o = outputsFromControls()
+        let screen = ScreenSettings(active: true, edge: o.screenEdge, thickness: o.screenThickness,
+                                    intensity: o.screenIntensity, displays: o.screenDisplays)
+        appLog("test glow \(kind)")
+        onTestGlow?(v, screen)
+    }
+
+    @objc private func testGlowApproval() { testGlow("approval") }
+    @objc private func testGlowDone() { testGlow("done") }
+
+    private func persist(_ change: (inout SignalProfileStore) -> Void) throws {
+        // Apply the edit to the latest file so the popover and this window never undo each other.
+        var fresh = SignalProfiles.load()
+        change(&fresh)
+        store = try SignalProfiles.save(fresh)
     }
 
     private func reloadModeMenu() {
@@ -544,6 +804,14 @@ final class ProfileSettingsController: NSViewController {
 
         loadEvent(p.approval, key: "approval")
         loadEvent(p.done, key: "done")
+        attentionEnabled.state = p.attention.enabled ? .on : .off
+        workingPopup.selectItem(at: profileWorkingOptions.firstIndex(where: { $0.id == p.attention.working }) ?? 0)
+        let timeoutIndex = profileDoneTimeoutOptions.enumerated()
+            .min(by: { abs($0.element.minutes - p.attention.doneTimeoutMinutes) < abs($1.element.minutes - p.attention.doneTimeoutMinutes) })?.offset ?? 3
+        doneTimeoutPopup.selectItem(at: timeoutIndex)
+        approvalPauseSlider.doubleValue = p.attention.approvalPause
+        donePauseSlider.doubleValue = p.attention.donePause
+        loadOutputs()
         updateValueLabels()
         updateSaveStatus(saved: true)
     }
@@ -583,7 +851,14 @@ final class ProfileSettingsController: NSViewController {
             otherAgentStyle: sourceStylePopups["otherAgent"].map { selectedID($0, options: profileSourceStyleOptions) } ?? old.otherAgentStyle,
             concurrentStyle: sourceStylePopups["concurrent"].map { selectedID($0, options: profileSourceStyleOptions) } ?? old.concurrentStyle,
             approval: readEvent("approval", fallback: old.approval),
-            done: readEvent("done", fallback: old.done)
+            done: readEvent("done", fallback: old.done),
+            attention: SignalAttentionConfig(
+                enabled: attentionEnabled.state == .on,
+                working: selectedID(workingPopup, options: profileWorkingOptions),
+                approvalPause: (approvalPauseSlider.doubleValue * 10).rounded() / 10,
+                donePause: (donePauseSlider.doubleValue * 10).rounded() / 10,
+                doneTimeoutMinutes: profileDoneTimeoutOptions[max(0, min(doneTimeoutPopup.indexOfSelectedItem, profileDoneTimeoutOptions.count - 1))].minutes
+            )
         ).sanitized(fallback: SignalProfiles.factoryProfile(for: editingMode))
     }
 
@@ -596,6 +871,10 @@ final class ProfileSettingsController: NSViewController {
             eventOnValue[key]?.stringValue = String(format: "%.2fs", eventOn[key]?.doubleValue ?? 0)
             eventOffValue[key]?.stringValue = String(format: "%.2fs", eventOff[key]?.doubleValue ?? 0)
         }
+        approvalPauseValue.stringValue = String(format: "%.1fs", approvalPauseSlider.doubleValue)
+        donePauseValue.stringValue = String(format: "%.1fs", donePauseSlider.doubleValue)
+        let attentionOn = attentionEnabled.state == .on
+        for c in [workingPopup, doneTimeoutPopup, approvalPauseSlider, donePauseSlider] as [NSControl] { c.isEnabled = attentionOn }
     }
 
     private func updateSaveStatus(saved: Bool, error: String? = nil) {
@@ -632,13 +911,17 @@ final class ProfileSettingsController: NSViewController {
         autosaveTimer?.invalidate()
         autosaveTimer = nil
         let p = profileFromControls()
-        if editingMode == "custom" {
-            store.customPresets[store.activeCustomPreset] = p
-        } else {
-            store.builtIns[editingMode] = p
-        }
+        let mode = editingMode
+        let preset = store.activeCustomPreset
         do {
-            store = try SignalProfiles.save(store)
+            try persist { s in
+                if mode == "custom" {
+                    s.customPresets[preset] = p
+                    s.activeCustomPreset = preset
+                } else {
+                    s.builtIns[mode] = p
+                }
+            }
             dirty = false
             updateSaveStatus(saved: true)
             appLog("profile saved mode=\(editingMode) revision=\(store.revision)")
@@ -650,8 +933,13 @@ final class ProfileSettingsController: NSViewController {
     }
 
     private func persistStoreSelection() {
+        let presets = store.customPresets
+        let active = store.activeCustomPreset
         do {
-            store = try SignalProfiles.save(store)
+            try persist { s in
+                s.customPresets = presets
+                s.activeCustomPreset = active
+            }
             updateSaveStatus(saved: true)
         } catch {
             updateSaveStatus(saved: false, error: error.localizedDescription)
@@ -760,10 +1048,16 @@ final class ProfileSettingsController: NSViewController {
 
         if editingMode == "custom" {
             store.customPresets[store.activeCustomPreset] = SignalProfiles.custom
+            persistStoreSelection()
         } else {
-            store.builtIns[editingMode] = SignalProfiles.factoryProfile(for: editingMode)
+            let mode = editingMode
+            do {
+                try persist { $0.builtIns[mode] = SignalProfiles.factoryProfile(for: mode) }
+                updateSaveStatus(saved: true)
+            } catch {
+                updateSaveStatus(saved: false, error: error.localizedDescription)
+            }
         }
-        persistStoreSelection()
         loadControls()
         appLog("profile reset mode=\(editingMode)")
     }
