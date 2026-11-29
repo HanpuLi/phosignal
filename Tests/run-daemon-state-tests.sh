@@ -40,6 +40,10 @@ print(eval(sys.argv[2]))
 PY
 }
 # wait_for <expression> <expected> [seconds]
+# The daemon log rotates at PHOSIGNAL_LOG_MAX_BYTES (tiny here), so a line may
+# already have moved to daemon.log.1 when it is checked.
+logq() { cat "$STATE/daemon.log.1" "$STATE/daemon.log" 2>/dev/null | grep -q "$1"; }
+
 wait_for() {
   local expr="$1" want="$2" limit="${3:-4}" got=""
   for _ in $(seq 1 $(( limit * 10 ))); do
@@ -104,7 +108,12 @@ wait_for "len(d['sessions'])" 0
 emit claude '{"hook_event_name":"UserPromptSubmit","session_id":"t3","prompt":"p"}'
 emit claude '{"hook_event_name":"Stop","session_id":"t3"}'
 wait_for "d['state']" done
+# Deterministic baseline: CI runners are VMs without a built-in display, so the
+# IOKit-derived state would already report the keyboard as hidden.
+"$BIN" lid open 60 >/dev/null
+wait_for "d['lid']['source']" override
 wait_for "d['lid']['closed']" False
+wait_for "d['lid']['keyboardVisible']" True
 wait_for "d['channels']['screen']['active']" False
 "$BIN" lid closed 60 >/dev/null
 wait_for "d['lid']['closed']" True
@@ -162,10 +171,10 @@ JSON
 : > "$STATE/active/legacy-marker"
 wait_for "sorted(s['id'] for s in d['sessions'])" "['claude-live', 'legacy-marker']"
 wait_for "{s['id']: s['state'] for s in d['sessions']}['legacy-marker']" working
-grep -q "removed session claude-dead: agent process $DEAD exited" "$STATE/daemon.log" || fail "dead agent session removed"
+logq "removed session claude-dead: agent process $DEAD exited" || fail "dead agent session removed"
 touch -t 202001010000 "$STATE/active/claude-live" "$STATE/active/legacy-marker"
 wait_for "[(s['id'], s['state'], s['stale']) for s in d['sessions']]" "[('claude-live', 'idle', True)]"
-grep -q "removed session legacy-marker: no activity" "$STATE/daemon.log" || fail "stale legacy marker removed"
+logq "removed session legacy-marker: no activity" || fail "stale legacy marker removed"
 kill "$SLEEPER"; wait "$SLEEPER" 2>/dev/null || true; SLEEPER=""
 wait_for "len(d['sessions'])" 0
 
@@ -175,12 +184,12 @@ wait_for "d['mode']" smart
 emit claude '{"hook_event_name":"UserPromptSubmit","session_id":"t5","prompt":"p"}'
 wait_for "d['visual']['kind']" working
 emit claude '{"hook_event_name":"PermissionRequest","session_id":"t5"}'
-for _ in $(seq 1 30); do grep -q "approval flash" "$STATE/daemon.log" && break; sleep 0.1; done
-grep -q "approval flash" "$STATE/daemon.log" || fail "legacy approval one-shot"
+for _ in $(seq 1 30); do logq "approval flash" && break; sleep 0.1; done
+logq "approval flash" || fail "legacy approval one-shot"
 wait_for "d['visual']['kind']" working
 emit claude '{"hook_event_name":"Stop","session_id":"t5"}'
-for _ in $(seq 1 30); do grep -q "done flash" "$STATE/daemon.log" && break; sleep 0.1; done
-grep -q "done flash" "$STATE/daemon.log" || fail "legacy done one-shot"
+for _ in $(seq 1 30); do logq "done flash" && break; sleep 0.1; done
+logq "done flash" || fail "legacy done one-shot"
 wait_for "d['visual']['kind']" none
 wait_for "d['state']" done     # the menu bar still shows done until acknowledged
 emit claude '{"hook_event_name":"SessionEnd","session_id":"t5"}'
@@ -195,7 +204,7 @@ kill -TERM "$DAEMON_PID"
 wait "$DAEMON_PID" || fail "daemon exit status"
 DAEMON_PID=""
 wait_for "d['state']" paused 1
-grep -q "outputs returned to system; exiting" "$STATE/daemon.log" || fail "clean exit logged"
+logq "outputs returned to system; exiting" || fail "clean exit logged"
 [[ -z "$(find "$STATE/active" -type f)" ]] || fail "no sessions left"
 
 echo "PASS daemon state machine / effective.json"
