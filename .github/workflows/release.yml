@@ -27,6 +27,7 @@ jobs:
           ./Tests/run-profile-store-tests.sh
           ./Tests/run-hook-config-tests.sh
           ./Tests/run-hook-behaviour-tests.sh
+          ./Tests/run-daemon-state-tests.sh
       - name: Build and verify source-build archive
         run: |
           ./scripts/build.sh
