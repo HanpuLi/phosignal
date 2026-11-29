@@ -6,7 +6,16 @@ BUILD="$ROOT/.build/release"
 GENERATED="$ROOT/.build/generated"
 VERSION="$(tr -d '[:space:]' < "$ROOT/VERSION")"
 BUILD_NUMBER="${BUILD_NUMBER:-1}"
-IDENTITY="${CODE_SIGN_IDENTITY:--}"
+# Signing identity: ad-hoc ("-") by default. For local installs, set PHOSIGNAL_SIGN_IDENTITY to a
+# code-signing identity in your keychain (name or SHA-1 from `security find-identity -v -p codesigning`)
+# so macOS keeps the Accessibility grant across rebuilds. CODE_SIGN_IDENTITY is accepted as a fallback.
+IDENTITY="${PHOSIGNAL_SIGN_IDENTITY:-${CODE_SIGN_IDENTITY:--}}"
+if [[ "$IDENTITY" == "-" ]]; then
+    echo "signing: ad-hoc (Accessibility must be re-granted after each rebuild)"
+else
+    echo "signing: identity from PHOSIGNAL_SIGN_IDENTITY/CODE_SIGN_IDENTITY"
+    echo "         (first use may show a keychain prompt for codesign; choose Always Allow)"
+fi
 
 rm -rf "$BUILD" "$GENERATED"
 mkdir -p "$BUILD" "$GENERATED"
@@ -15,8 +24,8 @@ cat "$ROOT/Sources/SignalProfiles.swift" "$ROOT/Sources/ProfileSettingsControlle
 cat "$ROOT/Sources/SignalProfiles.swift" "$ROOT/Sources/phosignald.swift" > "$GENERATED/DaemonMain.swift"
 
 # Keep CLI and GUI artifact names distinct even on the default case-insensitive macOS filesystem.
-xcrun swiftc -O -whole-module-optimization "$GENERATED/DaemonMain.swift" -o "$BUILD/phosignal-cli"
-xcrun swiftc -O -whole-module-optimization "$GENERATED/AppMain.swift" -framework AppKit -framework ApplicationServices -o "$BUILD/PhoSignal"
+xcrun swiftc -O -whole-module-optimization "$GENERATED/DaemonMain.swift" -framework IOKit -framework CoreGraphics -o "$BUILD/phosignal-cli"
+xcrun swiftc -O -whole-module-optimization "$GENERATED/AppMain.swift" -framework AppKit -framework ApplicationServices -framework QuartzCore -o "$BUILD/PhoSignal"
 xcrun clang -O2 -Wall -Wextra -Werror "$ROOT/Helpers/magsafe-led.c" -framework IOKit -o "$BUILD/magsafe-led"
 xcrun clang -O2 -Wall -Wextra "$ROOT/Integrations/chatgpt-status-watch.c" -framework ApplicationServices -framework CoreGraphics -framework CoreFoundation -o "$BUILD/chatgpt-status-watch"
 install -m 755 "$ROOT/Integrations/phosignal-hook.py" "$BUILD/phosignal-hook.py"
@@ -31,8 +40,8 @@ if cmp -s "$BUILD/phosignal-cli" "$BUILD/PhoSignal"; then
     exit 1
 fi
 SMOKE_STATE="$GENERATED/cli-smoke-state"
-PHOSIGNAL_STATE_DIR="$SMOKE_STATE" PHOSIGNAL_MAGSAFE_HELPER="/nonexistent/phosignal-helper"     "$BUILD/phosignal-cli" profiles init >/dev/null
-PHOSIGNAL_STATE_DIR="$SMOKE_STATE" PHOSIGNAL_MAGSAFE_HELPER="/nonexistent/phosignal-helper"     "$BUILD/phosignal-cli" profiles | grep -q 'profiles revision='
+PHOSIGNAL_STATE_DIR="$SMOKE_STATE" PHOSIGNAL_DISABLE_HARDWARE=1 "$BUILD/phosignal-cli" profiles init >/dev/null
+PHOSIGNAL_STATE_DIR="$SMOKE_STATE" PHOSIGNAL_DISABLE_HARDWARE=1 "$BUILD/phosignal-cli" profiles | grep -q 'profiles revision='
 
 STAGE_ROOT="$(mktemp -d /tmp/phosignal-app.XXXXXX)"
 trap 'rm -rf "$STAGE_ROOT"' EXIT
@@ -83,6 +92,10 @@ plutil -lint "$APP/Contents/Info.plist" >/dev/null
 xattr -cr "$APP" 2>/dev/null || true
 codesign --force --deep --timestamp=none --sign "$IDENTITY" "$APP"
 codesign --verify --deep --strict "$APP"
+if [[ "$IDENTITY" != "-" ]]; then
+    # A stable identity gives a certificate-based designated requirement instead of a cdhash.
+    codesign -d -r- "$APP" 2>&1 | grep -q 'certificate' || { echo "expected a certificate-based designated requirement" >&2; exit 1; }
+fi
 
 # Keep the signed bundle out of Desktop/iCloud: file-provider xattrs can invalidate
 # an ad-hoc signature after the fact. Publish a ZIP created from the clean /tmp bundle.

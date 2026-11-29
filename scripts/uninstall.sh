@@ -23,6 +23,7 @@ launchctl bootout "gui/$UID_NUM" "$DAEMON_PLIST" 2>/dev/null || true
 launchctl bootout "gui/$UID_NUM" "$UI_PLIST" 2>/dev/null || true
 rm -f "$DAEMON_PLIST" "$UI_PLIST"
 pkill -x PhoSignal 2>/dev/null || true
+pkill -f "PhoSignal.app/Contents/Helpers/chatgpt-status-watch" 2>/dev/null || true
 
 /usr/bin/python3 "$ROOT/scripts/configure-hooks.py" --remove --hook-path "$BIN_DIR/phosignal-hook.py" 2>/dev/null || true
 
