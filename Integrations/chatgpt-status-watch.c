@@ -20,7 +20,7 @@
 #define POLL_USEC 1000000
 
 static volatile sig_atomic_t g_stop = 0;
-static char g_active[PATH_MAX], g_codex_exec[PATH_MAX], g_active_dir[PATH_MAX], g_done[PATH_MAX], g_pulse[PATH_MAX], g_log[PATH_MAX];
+static char g_active[PATH_MAX], g_codex_exec[PATH_MAX], g_active_dir[PATH_MAX], g_log[PATH_MAX];
 
 typedef struct {
     int busy;
@@ -45,22 +45,69 @@ static void touch_file(const char *p) {
 }
 static void remove_file(const char *p) { unlink(p); }
 
-static int active_dir_empty(void) {
+static double now_sec(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (double)tv.tv_sec + tv.tv_usec / 1e6;
+}
+
+/* Session files are JSON written to a dot-prefixed temp file and renamed into place,
+ * so the daemon never reads a partial record. Names starting with '.' are ignored. */
+static int write_state(const char *path, const char *source, const char *state, double since) {
+    char tmp[PATH_MAX];
+    const char *slash = strrchr(path, '/');
+    if (!slash) return -1;
+    int dirlen = (int)(slash - path);
+    if (snprintf(tmp, sizeof(tmp), "%.*s/.%s.%d.tmp", dirlen, path, slash + 1, (int)getpid()) >= (int)sizeof(tmp))
+        return -1;
+    FILE *f = fopen(tmp, "w");
+    if (!f) return -1;
+    double now = now_sec();
+    fprintf(f, "{\"v\":1,\"source\":\"%s\",\"session_id\":\"%s\",\"project\":\"\",\"state\":\"%s\","
+               "\"since\":%.3f,\"updated\":%.3f,\"event\":\"ax-status\"}",
+            source, slash + 1, state, since, now);
+    if (fclose(f) != 0) { unlink(tmp); return -1; }
+    if (rename(tmp, path) != 0) { unlink(tmp); return -1; }
+    return 0;
+}
+
+/* Returns 1 when the file exists and records `state`. */
+static int file_has_state(const char *path, const char *state) {
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char buf[1024];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    char needle[64];
+    snprintf(needle, sizeof(needle), "\"state\":\"%s\"", state);
+    return strstr(buf, needle) != NULL;
+}
+
+/* Codex hooks report the same run; skip the exec fallback's own "done" if they were active recently. */
+static int codex_hooks_recent(double window) {
     DIR *d = opendir(g_active_dir);
-    if (!d) return 1;
-    int empty = 1;
+    if (!d) return 0;
+    int found = 0;
+    double now = now_sec();
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL) {
-        if (strcmp(ent->d_name, ".") != 0 && strcmp(ent->d_name, "..") != 0) {
-            empty = 0;
-            break;
-        }
+        if (strncmp(ent->d_name, "codex-", 6) != 0 || strcmp(ent->d_name, "codex-exec-process") == 0) continue;
+        char p[PATH_MAX];
+        if (snprintf(p, sizeof(p), "%s/%s", g_active_dir, ent->d_name) >= (int)sizeof(p)) continue;
+        struct stat st;
+        if (stat(p, &st) == 0 && now - (double)st.st_mtimespec.tv_sec <= window) { found = 1; break; }
     }
     closedir(d);
-    return empty;
+    return found;
 }
 
 static void log_line(const char *s) {
+    struct stat st;
+    if (stat(g_log, &st) == 0 && st.st_size > 512 * 1024) {
+        char rotated[PATH_MAX];
+        if (snprintf(rotated, sizeof(rotated), "%s.1", g_log) < (int)sizeof(rotated)) rename(g_log, rotated);
+    }
     FILE *f = fopen(g_log, "a");
     if (!f) return;
     time_t now = time(NULL);
@@ -358,8 +405,6 @@ int main(int argc, char **argv) {
     snprintf(g_active_dir, sizeof(g_active_dir), "%s", adir);
     snprintf(g_active, sizeof(g_active), "%s/chatgpt-ui", adir);
     snprintf(g_codex_exec, sizeof(g_codex_exec), "%s/codex-exec-process", adir);
-    snprintf(g_done, sizeof(g_done), "%s/done", dir);
-    snprintf(g_pulse, sizeof(g_pulse), "%s/pulse", dir);
     snprintf(g_log, sizeof(g_log), "%s/chatgpt-watch.log", dir);
 
     int once = (argc > 1 && strcmp(argv[1], "--once") == 0);
@@ -382,11 +427,32 @@ int main(int argc, char **argv) {
     signal(SIGINT, on_sig);
     signal(SIGHUP, on_sig);
 
-    int prev_busy = 0, prev_waiting = 0, failures = 0, prev_codex_exec = 0, prev_trusted = -1;
+    /* ChatGPT UI session state: 0 none, 1 working, 2 approval (needs input), 3 done (awaiting the user). */
+    enum { ST_NONE = 0, ST_WORKING = 1, ST_APPROVAL = 2, ST_DONE = 3 };
+    static const char *state_names[] = {"", "working", "approval", "done"};
+    int ui_state = ST_NONE;
+    double ui_since = 0;
+    /* Keep an unacknowledged "done" across watcher restarts; anything else from a previous run is stale. */
+    if (file_has_state(g_active, "done")) {
+        ui_state = ST_DONE;
+        struct stat st;
+        ui_since = stat(g_active, &st) == 0 ? (double)st.st_mtimespec.tv_sec : now_sec();
+    } else {
+        remove_file(g_active);
+    }
+    remove_file(g_codex_exec);
+
+    int failures = 0, prev_codex_exec = 0, prev_trusted = -1;
     pid_t last_pid = 0;
     log_line("ChatGPT/Codex watcher started");
 
+    pid_t parent = getppid();
     while (!g_stop) {
+        /* The app owns the Accessibility grant; never outlive it as an orphan. */
+        if (getppid() != parent) {
+            log_line("parent app exited; stopping");
+            break;
+        }
         trusted = AXIsProcessTrusted() ? 1 : 0;
         if (trusted != prev_trusted) {
             log_line(trusted ? "Accessibility permission available" : "Accessibility permission missing");
@@ -410,55 +476,63 @@ int main(int argc, char **argv) {
         }
 
         codex_exec = any_codex_exec();
+        double now = now_sec();
         if (codex_exec) {
-            touch_file(g_codex_exec);
-            if (!prev_codex_exec) log_line("Codex exec process active (hook fallback)");
-        } else {
-            if (prev_codex_exec) {
-                remove_file(g_codex_exec);
-                if (active_dir_empty()) touch_file(g_done);
-                log_line("Codex exec process ended");
+            if (!prev_codex_exec) {
+                write_state(g_codex_exec, "codex", "working", now);
+                log_line("Codex exec process active (hook fallback)");
             } else {
+                touch_file(g_codex_exec);
+            }
+        } else if (prev_codex_exec) {
+            if (codex_hooks_recent(20.0)) {
                 remove_file(g_codex_exec);
+                log_line("Codex exec process ended (hooks reported the run)");
+            } else {
+                write_state(g_codex_exec, "codex", "done", now);
+                log_line("Codex exec process ended");
             }
         }
         prev_codex_exec = codex_exec;
 
+        int next = ui_state;
         if (cur.valid && cur.busy) {
-            touch_file(g_active);
-            if (cur.waiting && !prev_waiting) {
-                touch_file(g_pulse);
-                log_line("ChatGPT needs input/approval");
-            }
-            if (!prev_busy) {
-                char msg[384];
-                snprintf(msg, sizeof(msg), "ChatGPT working (%s)",
-                         cur.label[0] ? cur.label : "status");
-                log_line(msg);
-            }
-            prev_busy = 1;
-            prev_waiting = cur.waiting;
+            next = cur.waiting ? ST_APPROVAL : ST_WORKING;
         } else if (cur.valid && !cur.busy) {
-            if (prev_busy) {
+            next = (ui_state == ST_WORKING || ui_state == ST_APPROVAL || ui_state == ST_DONE) ? ST_DONE : ST_NONE;
+        } else if (failures >= 4 && ui_state != ST_NONE) {
+            if (ui_state != ST_DONE) log_line("ChatGPT status unavailable; clearing stale UI activity");
+            next = (ui_state == ST_DONE && pid) ? ST_DONE : ST_NONE;
+        }
+
+        if (next != ui_state) {
+            if (next == ST_NONE) {
                 remove_file(g_active);
-                if (active_dir_empty()) touch_file(g_done);
-                log_line("ChatGPT idle");
             } else {
-                remove_file(g_active);
+                ui_since = now;
+                write_state(g_active, "chatgpt", state_names[next], ui_since);
             }
-            prev_busy = 0;
-            prev_waiting = 0;
-        } else if (failures >= 4) {
-            if (prev_busy) log_line("ChatGPT status unavailable; clearing stale UI activity");
-            remove_file(g_active);
-            prev_busy = 0;
-            prev_waiting = 0;
+            char msg[384];
+            if (next == ST_WORKING && ui_state != ST_APPROVAL)
+                snprintf(msg, sizeof(msg), "ChatGPT working (%s)", cur.label[0] ? cur.label : "status");
+            else if (next == ST_WORKING)
+                snprintf(msg, sizeof(msg), "ChatGPT resumed working");
+            else if (next == ST_APPROVAL)
+                snprintf(msg, sizeof(msg), "ChatGPT needs input/approval");
+            else if (next == ST_DONE)
+                snprintf(msg, sizeof(msg), "ChatGPT idle (done, awaiting user)");
+            else
+                snprintf(msg, sizeof(msg), "ChatGPT idle");
+            log_line(msg);
+            ui_state = next;
+        } else if (ui_state == ST_WORKING || ui_state == ST_APPROVAL) {
+            touch_file(g_active);   /* heartbeat for stale detection */
         }
 
         usleep(POLL_USEC);
     }
 
-    remove_file(g_active);
+    if (ui_state != ST_DONE) remove_file(g_active);
     remove_file(g_codex_exec);
     log_line("ChatGPT/Codex watcher stopped");
     return 0;

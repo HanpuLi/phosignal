@@ -46,6 +46,8 @@ stamp="$(date +%Y%m%d-%H%M%S)"
 launchctl bootout "gui/$UID_NUM/io.github.hanpuli.phosignal.daemon" 2>/dev/null || true
 launchctl bootout "gui/$UID_NUM/io.github.hanpuli.phosignal.ui" 2>/dev/null || true
 pkill -x PhoSignal 2>/dev/null || true
+# A killed app does not stop its helper; v1.0 watchers would otherwise keep writing old-format markers.
+pkill -f "PhoSignal.app/Contents/Helpers/chatgpt-status-watch" 2>/dev/null || true
 sleep 0.3
 
 if [[ -d "$APP_DST" ]]; then
@@ -56,7 +58,8 @@ if [[ -x "$BIN_DIR/phosignal" ]]; then
 fi
 
 install -m 755 "$ROOT/.build/release/phosignal-cli" "$BIN_DIR/phosignal"
-install -m 755 "$ROOT/.build/release/phosignal-hook.py" "$BIN_DIR/phosignal-hook.py"
+# -S: replace atomically; running Claude/Codex sessions may invoke the hook at any moment.
+install -S -m 755 "$ROOT/.build/release/phosignal-hook.py" "$BIN_DIR/phosignal-hook.py"
 
 # ACLC is the only privileged surface. The helper exposes no arbitrary/raw SMC command.
 sudo install -d -o root -g wheel -m 755 /Library/PrivilegedHelperTools
@@ -88,7 +91,9 @@ cat > "$DAEMON_PLIST" <<PLIST
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
-  <key>ProcessType</key><string>Background</string>
+  <!-- Background/Standard agents get timer coalescing that stretches the 50 ms animation tick to
+       ~180-250 ms, so flashes alias. The daemon is idle-cheap; Interactive keeps its timers honest. -->
+  <key>ProcessType</key><string>Interactive</string>
   <key>StandardOutPath</key><string>$STATE/daemon.log</string>
   <key>StandardErrorPath</key><string>$STATE/daemon.log</string>
 </dict></plist>
@@ -115,7 +120,9 @@ fi
 
 launchctl bootstrap "gui/$UID_NUM" "$DAEMON_PLIST"
 launchctl bootstrap "gui/$UID_NUM" "$UI_PLIST"
-open -gj "$APP_DST"
+# The UI agent opens the app (RunAtLoad). A second `open` would count as a reopen and show the popover.
+for _ in 1 2 3 4 5 6; do pgrep -x PhoSignal >/dev/null && break; sleep 0.5; done
+pgrep -x PhoSignal >/dev/null || open -gj "$APP_DST"
 sleep 1
 
 if ! launchctl print "gui/$UID_NUM/io.github.hanpuli.phosignal.daemon" | grep -q "state = running"; then
@@ -130,6 +137,22 @@ fi
 if ! sudo -n "$HELPER_DST" read >/dev/null 2>&1; then
   echo "MagSafe helper/sudoers verification failed" >&2
   exit 1
+fi
+published=0
+for _ in 1 2 3 4 5 6; do
+  if [[ -f "$STATE/effective.json" ]] && (( $(date +%s) - $(stat -f %m "$STATE/effective.json") <= 5 )); then
+    published=1; break
+  fi
+  sleep 0.5
+done
+if (( ! published )); then
+  echo "PhoSignal daemon is running but not publishing effective.json" >&2
+  tail -20 "$STATE/daemon.log" >&2 || true
+  exit 1
+fi
+if codesign -d -r- "$APP_DST" 2>&1 | grep -q 'cdhash'; then
+  echo "Note: ad-hoc signed. macOS ties the Accessibility grant to this exact build; re-grant PhoSignal under"
+  echo "      Privacy & Security → Accessibility, or install with PHOSIGNAL_SIGN_IDENTITY for a stable identity."
 fi
 
 echo "Installed PhoSignal $VERSION"
