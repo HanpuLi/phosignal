@@ -28,6 +28,7 @@ jobs:
           ./Tests/run-hook-config-tests.sh
           ./Tests/run-hook-behaviour-tests.sh
           ./Tests/run-daemon-state-tests.sh
+          ./Tests/run-daemon-memory-tests.sh
       - name: Build and verify source-build archive
         run: |
           ./scripts/build.sh

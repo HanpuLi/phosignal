@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.1 — 2026-12-13
+
+### Fixed
+- **The daemon leaked memory continuously, roughly 3 GB a day.** Its main loop runs on the main thread without a run loop, so the autorelease pool was never drained: every `effective.json` publish (a JSON encode on each 50–250 ms tick), every session-file read and every battery check stayed alive. On a MacBook Pro the daemon reached a 10 GB footprint after three and a half days and pushed the machine deep into swap. Each loop pass now runs in its own autorelease pool, and the MagSafe helper queue drains after every run. Live heap objects now stay flat (about 480 KB in a 4-minute soak at the 50 ms tick).
+- Restart the daemon (or reinstall) to release memory held by a running 1.1.0 daemon.
+
+### Added
+- `Tests/run-daemon-memory-tests.sh`: runs the real daemon with hardware disabled at its 50 ms tick and fails if JSON writer, reader or dictionary objects accumulate (1.1.0 left one writer behind per tick, about 380 in 20 seconds). Runs in CI and before tagged releases.
+
 ## 1.1.0 — 2026-11-29
 
 ### Added
