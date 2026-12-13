@@ -137,10 +137,11 @@ Keyboard and MagSafe are independent channels. If `KeyboardBrightnessClient` is 
 ./Tests/run-hook-config-tests.sh
 ./Tests/run-hook-behaviour-tests.sh
 ./Tests/run-daemon-state-tests.sh
+./Tests/run-daemon-memory-tests.sh
 ./scripts/build.sh
 ```
 
-CI builds all native components on macOS and runs persistence, hook-merge, hook-state and daemon state-machine tests without touching real hardware (`PHOSIGNAL_DISABLE_HARDWARE=1`, isolated `PHOSIGNAL_STATE_DIR`).
+CI builds all native components on macOS and runs persistence, hook-merge, hook-state, daemon state-machine and daemon memory tests without touching real hardware (`PHOSIGNAL_DISABLE_HARDWARE=1`, isolated `PHOSIGNAL_STATE_DIR`).
 
 ## Project history and name
 

@@ -33,6 +33,8 @@ jobs:
         run: ./Tests/run-hook-behaviour-tests.sh
       - name: Daemon state machine tests (hardware disabled)
         run: ./Tests/run-daemon-state-tests.sh
+      - name: Daemon memory tests (hardware disabled)
+        run: ./Tests/run-daemon-memory-tests.sh
       - name: Build native components and app
         run: ./scripts/build.sh
       - name: Verify release archive

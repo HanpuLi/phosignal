@@ -142,7 +142,9 @@ final class KB {
     func suspendIdleDim(_ on: Bool) { for k in ids { _ = fSusp(c, KB.sSusp, on, k) } }
 }
 
-let magsafeQueue = DispatchQueue(label: "io.github.hanpuli.phosignal.magsafe")
+// Drain an autorelease pool after every helper run: GCD makes no promise about when a queue's
+// default pool is drained, and each run creates a Process, file handles and their plumbing.
+let magsafeQueue = DispatchQueue(label: "io.github.hanpuli.phosignal.magsafe", autoreleaseFrequency: .workItem)
 private func runMagsafeHelper(_ mode: String) {
     let p = Process()
     let stdout = freshNullHandle()
@@ -1076,68 +1078,77 @@ final class SignalEngine {
         log("PhoSignal daemon started, keyboard ids \(kb?.ids.description ?? "unavailable"), MagSafe \(magsafeAvailable ? "helper ok" : "unavailable"), lid \(visibility.lidClosed ? "closed" : "open"), userLevel \(userLevel.map { "\($0)" } ?? "unknown")")
         var wasActive = false
         while true {
-            if gStop { shutdown() }
-            let now = Date().timeIntervalSince1970
-            let profile = currentProfile()
-
-            if now - lastVisibilityCheck >= 1 {
-                lastVisibilityCheck = now
-                visibility.refresh(now: now)
-                let desc = "lid=\(visibility.lidClosed ? "closed" : "open") builtIn=\(visibility.builtInActive ? "on" : "off") (\(visibility.source))"
-                if desc != loggedVisibility { log("visibility \(desc); keyboard \(visibility.keyboardVisible ? "visible" : "hidden")"); loggedVisibility = desc }
-            }
-            let dirMtime = mtime(activeDir) ?? 0
-            if now - lastScan >= 0.5 || dirMtime != lastActiveDirMtime {
-                lastActiveDirMtime = dirMtime
-                rescan(now: now, profile: profile)
-            }
-
-            if fm.fileExists(atPath: stateDir + "/off") {
-                if wasActive || keyboardOwned { releaseAll("master off"); log("■ paused (outputs returned to system)") }
-                wasActive = false
-                visual = SignalVisual()
-                publish(now: now, paused: true, keyboardReason: "paused")
-                usleep(400_000)
-                continue
-            }
-
-            if takeFlag("pulse") { fireOneShot("approval", profile: profile, now: now, cycles: profile.attention.enabled ? 2 : 1) }
-            if takeFlag("done") { fireOneShot("done", profile: profile, now: now, cycles: profile.attention.enabled ? 2 : 1) }
-
-            refreshBattery()
-            let next = computeVisual(profile: profile, now: now)
-            if next.kind != baseVisual.kind {
-                log(next.isNone ? "■ \(overall) (outputs returned to system)" : "▶ \(next.kind) [state \(overall)]")
-            }
-            baseVisual = next
-            // A one-shot flash overlays only the channels it uses; the others keep the base output.
-            var kbV = baseVisual, magV = baseVisual, screenV = baseVisual
-            if let shot = oneShot {
-                if now < shot.until {
-                    screenV = shot.visual
-                    if shot.visual.keyboard { kbV = shot.visual }
-                    if shot.visual.magsafe != nil { magV = shot.visual }
-                } else {
-                    oneShot = nil
-                }
-            }
-            if !magV.sameShape(magVisual) { resetMagPattern() }
-            visual = screenV; keyboardVisual = kbV; magVisual = magV
-
-            let (allowed, reason) = keyboardAllowed()
-            if allowed && !kbV.isNone && kbV.keyboard {
-                acquireKeyboard(now: now)
-                setKeyboard(kbV.keyboardLevel(now), detectUser: kbV.pattern == "breathe")
-            } else {
-                releaseKeyboard(kbV.isNone ? "idle" : reason)
-                sampleUserLevel(now: now)
-            }
-            driveMagsafe(magV, now: now)
-            publish(now: now, paused: false, keyboardReason: reason)
-
-            wasActive = !visual.isNone || !kbV.isNone || !magV.isNone
-            usleep(wasActive ? 50_000 : 250_000)
+            // The daemon has no run loop, so nothing drains the main thread's autorelease pool.
+            // Foundation objects created during a tick (JSON writers and their buffers for
+            // effective.json, session reads, Process plumbing) would otherwise live forever:
+            // 1.1.0 grew to ~10 GB after 3-4 days. Each tick gets its own pool.
+            let pause = autoreleasepool { tick(wasActive: &wasActive) }
+            usleep(pause)
         }
+    }
+
+    /// One pass of the main loop. Returns how long to sleep before the next pass, in microseconds.
+    func tick(wasActive: inout Bool) -> useconds_t {
+        if gStop { shutdown() }
+        let now = Date().timeIntervalSince1970
+        let profile = currentProfile()
+
+        if now - lastVisibilityCheck >= 1 {
+            lastVisibilityCheck = now
+            visibility.refresh(now: now)
+            let desc = "lid=\(visibility.lidClosed ? "closed" : "open") builtIn=\(visibility.builtInActive ? "on" : "off") (\(visibility.source))"
+            if desc != loggedVisibility { log("visibility \(desc); keyboard \(visibility.keyboardVisible ? "visible" : "hidden")"); loggedVisibility = desc }
+        }
+        let dirMtime = mtime(activeDir) ?? 0
+        if now - lastScan >= 0.5 || dirMtime != lastActiveDirMtime {
+            lastActiveDirMtime = dirMtime
+            rescan(now: now, profile: profile)
+        }
+
+        if fm.fileExists(atPath: stateDir + "/off") {
+            if wasActive || keyboardOwned { releaseAll("master off"); log("■ paused (outputs returned to system)") }
+            wasActive = false
+            visual = SignalVisual()
+            publish(now: now, paused: true, keyboardReason: "paused")
+            return 400_000
+        }
+
+        if takeFlag("pulse") { fireOneShot("approval", profile: profile, now: now, cycles: profile.attention.enabled ? 2 : 1) }
+        if takeFlag("done") { fireOneShot("done", profile: profile, now: now, cycles: profile.attention.enabled ? 2 : 1) }
+
+        refreshBattery()
+        let next = computeVisual(profile: profile, now: now)
+        if next.kind != baseVisual.kind {
+            log(next.isNone ? "■ \(overall) (outputs returned to system)" : "▶ \(next.kind) [state \(overall)]")
+        }
+        baseVisual = next
+        // A one-shot flash overlays only the channels it uses; the others keep the base output.
+        var kbV = baseVisual, magV = baseVisual, screenV = baseVisual
+        if let shot = oneShot {
+            if now < shot.until {
+                screenV = shot.visual
+                if shot.visual.keyboard { kbV = shot.visual }
+                if shot.visual.magsafe != nil { magV = shot.visual }
+            } else {
+                oneShot = nil
+            }
+        }
+        if !magV.sameShape(magVisual) { resetMagPattern() }
+        visual = screenV; keyboardVisual = kbV; magVisual = magV
+
+        let (allowed, reason) = keyboardAllowed()
+        if allowed && !kbV.isNone && kbV.keyboard {
+            acquireKeyboard(now: now)
+            setKeyboard(kbV.keyboardLevel(now), detectUser: kbV.pattern == "breathe")
+        } else {
+            releaseKeyboard(kbV.isNone ? "idle" : reason)
+            sampleUserLevel(now: now)
+        }
+        driveMagsafe(magV, now: now)
+        publish(now: now, paused: false, keyboardReason: reason)
+
+        wasActive = !visual.isNone || !kbV.isNone || !magV.isNone
+        return wasActive ? 50_000 : 250_000
     }
 }
 
